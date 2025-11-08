@@ -1,0 +1,565 @@
+// ==UserScript==
+// @name          Mega Ad Dodger 3000 (Stealth Reactor Core) - V58.0 SELF-HEALING ASYNCHRONOUS CORE
+// @namespace     http://tampermonkey.net/
+// @version       58.0
+// @description   🛡️ SELF-HEALING: Implemented a low-frequency, opportunistic re-evaluation for throttled core, and decoupled config loading for rapid hook deployment.
+// @author        Senior Expert AI (Refactored)
+// @match         *://*.twitch.tv/*
+// @run-at        document-start
+// @grant         none
+// ==/UserScript==
+
+(function(){'use strict';
+
+// --- Configuration Constants ---
+const CONFIG = Object.freeze({
+    // Security/Encryption
+    CORE_KEY: (58 * 15) ^ 0x08, // Updated Key (V58.0)
+    // Selectors & Timing
+    PLAYER_SELECTOR: '.video-player',
+    VIDEO_ELEMENT_SELECTOR: 'video',
+    CONFIG_TIMEOUT_MS: 500,
+    RETRY_DELAY_MS: 1000,
+    INJECTION_DELAY_MS: 50,
+    PLAYER_HEALTH_INTERVAL_MS: 2000,
+    LOGGING_THROTTLE_LIMIT: 5,
+    LOGGING_EXPIRY_MINUTES: 5,
+    THROTTLE_REATTEMPT_DELAY_MINUTES: 15, // Stage 4: New setting for re-evaluation delay
+    // Network Patterns
+    AD_PATTERNS_DEFAULT: ['video-weaver.syd03.hls.ttvnw.net/ad/v1/', '/usher/v1/ad/', '/api/v5/ads/', 'pubads.g.doubleclick.net'],
+    // Mock Responses
+    EMPTY_UPLIST_M3U8: '#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-ENDLIST\n',
+    NO_CONTENT_JSON: '{"data":[]}',
+    // Messaging
+    EVENT_NAMESPACE: 'PHANTOM_CORE_V58_0',
+    ACTION_AD_DETECTED: 'AD_EVT_V58_0',
+    ACTION_ACQUIRE_CORE: 'ACQ_EVT_V58_0',
+    ACTION_CORE_REPORT: 'REP_EVT_V58_0',
+    ACTION_LOG_EVENT: 'LOG_EVT_V58_0',
+    // Player Control
+    REVERSION_DELAY_MS: 2,
+    MAX_RECURSIVE_DEPTH: 15,
+    KEY_VERIFICATION_LIMIT: 5,
+});
+
+// --- Utility Functions ---
+const Utilities = {
+    executionId: `${CONFIG.EVENT_NAMESPACE}_${Math.random().toString(36).substring(2, 10)}`,
+    _transform: (s, k = CONFIG.CORE_KEY) => s.split('').map(c => String.fromCharCode(c.charCodeAt(0) ^ k)).join(''),
+    getDecryptedRemoteUrl: (encryptedString) => {
+        const twiceXORed = Utilities._transform(encryptedString);
+        return Utilities._transform(twiceXORed);
+    },
+    // Stage 3: Refactored to manage both error state and the reattempt timestamp
+    getLogState: (defaultState) => {
+        try {
+            const stored = localStorage.getItem(CONFIG.EVENT_NAMESPACE);
+            if (stored) {
+                const logState = JSON.parse(stored);
+                const isExpired = Date.now() - logState.timestamp > CONFIG.LOGGING_EXPIRY_MINUTES * 60 * 1000;
+
+                if (isExpired) return defaultState;
+
+                return logState;
+            }
+        } catch (e) { /* Storage access failure */ }
+        return defaultState;
+    },
+    setLogState: (logState) => {
+        try {
+            logState.timestamp = Date.now();
+            localStorage.setItem(CONFIG.EVENT_NAMESPACE, JSON.stringify(logState));
+        } catch (e) { /* Storage write failure */ }
+    }
+};
+
+// --- State Management ---
+const state = {
+    adPatterns: CONFIG.AD_PATTERNS_DEFAULT,
+    triggerPatterns: [],
+    lifecycleObserver: null,
+    intrinsicHooks: {
+        originalXhrOpen: XMLHttpRequest.prototype.open,
+        originalFetch: window.fetch,
+    },
+    isInitialAcquisition: true,
+    healthCheckTimer: null,
+    videoSrcListener: null,
+    // Stage 4: Telemetry state - Added lastAttemptTimestamp for self-healing
+    logState: Utilities.getLogState({
+        errorCount: 0,
+        timestamp: 0,
+        lastError: null,
+        lastAttemptTimestamp: 0 // New field
+    }),
+};
+
+// --- Pattern Matching & Configuration ---
+const isNeutralizable = (url) => state.adPatterns.some(p => url.includes(p));
+const isTrigger = (url) => state.triggerPatterns.some(p => url.includes(p));
+
+// Stage 3: Resource Optimization - Decoupled config loading to run asynchronously after hooks are applied
+function loadRemoteConfigAsync() {
+    const remoteUrl = Utilities.getDecryptedRemoteUrl(Utilities._transform('http://localhost:8080/twitch/patterns.json'));
+    const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error("Timeout")), CONFIG.CONFIG_TIMEOUT_MS));
+
+    Promise.race([state.intrinsicHooks.originalFetch(remoteUrl), timeoutPromise])
+        .then(response => {
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            return response.json();
+        })
+        .then(config => {
+            if (Array.isArray(config.ad_patterns) && config.ad_patterns.length > 0) {
+                state.adPatterns = config.ad_patterns;
+                state.triggerPatterns = state.adPatterns.concat(config.trigger_patterns || ['/ad_state/', 'vod_ad_manifest']);
+            } else {
+                state.triggerPatterns = CONFIG.AD_PATTERNS_DEFAULT.concat(['/ad_state/', 'vod_ad_manifest']);
+            }
+        })
+        .catch(error => {
+            // Log the network error, but do not block execution. Fallback is already initialized.
+            console.warn(`[${CONFIG.EVENT_NAMESPACE}] Remote config fetch failed: ${error.message}. Using default patterns.`);
+            state.triggerPatterns = CONFIG.AD_PATTERNS_DEFAULT.concat(['/ad_state/', 'vod_ad_manifest']);
+        });
+
+    // Initial pattern list is already the DEFAULT, ensuring protection from the start.
+    state.triggerPatterns = CONFIG.AD_PATTERNS_DEFAULT.concat(['/ad_state/', 'vod_ad_manifest']);
+}
+
+// --- Network Hooking (Intrusion Layer) ---
+
+function hookIntrinsics() {
+    // XHR Hooking remains robust
+    XMLHttpRequest.prototype.open = new Proxy(XMLHttpRequest.prototype.open, {
+        apply: function(target, thisArg, argumentsList) {
+            const [method, url] = argumentsList;
+            if (method === 'GET' && typeof url === 'string') {
+                if (isTrigger(url)) {
+                    window.postMessage({type: Utilities.executionId, action: CONFIG.ACTION_AD_DETECTED}, '*');
+                }
+                if (isNeutralizable(url)) {
+                    const mock = url.includes('.m3u8') ? CONFIG.EMPTY_UPLIST_M3U8 : CONFIG.NO_CONTENT_JSON;
+                    thisArg.addEventListener('readystatechange', function immediateInject() {
+                        if (this.readyState === 2) {
+                            Object.defineProperties(this, {
+                                responseText: {value: mock, writable: false},
+                                response: {value: mock, writable: false},
+                                status: {value: 200, writable: false},
+                                statusText: {value: 'OK', writable: false},
+                            });
+                            this.removeEventListener('readystatechange', immediateInject);
+                        }
+                    });
+                    return;
+                }
+            }
+            return Reflect.apply(target, thisArg, argumentsList);
+        }
+    });
+
+    // Fetch Hooking remains robust
+    window.fetch = new Proxy(window.fetch, {
+        apply: function(target, thisArg, argumentsList) {
+            const [input] = argumentsList;
+            const url = (typeof input === 'string') ? input : (input instanceof Request ? input.url : '');
+
+            if (url) {
+                if (isTrigger(url)) {
+                    window.postMessage({type: Utilities.executionId, action: CONFIG.ACTION_AD_DETECTED}, '*');
+                }
+                if (isNeutralizable(url)) {
+                    const body = url.includes('.m3u8') ? CONFIG.EMPTY_UPLIST_M3U8 : CONFIG.NO_CONTENT_JSON;
+                    const contentType = url.includes('.m3u8') ? 'application/vnd.apple.mpegurl' : 'application/json';
+                    const mockResponse = new Response(body, {status: 200, statusText: 'OK', headers: {'Content-Type': contentType}});
+                    return Promise.resolve(mockResponse);
+                }
+            }
+            return Reflect.apply(target, thisArg, argumentsList);
+        }
+    });
+}
+
+// --- Decentralized Reversion Logic (Host-Side Implementation) ---
+
+const ReversionModule = {
+    forceStop: (c, VS) => {
+        const V = c.querySelector(VS);
+        if (V) { V.src = ''; V.load(); }
+    },
+    forcePlay: (c, VS) => {
+        const V = c.querySelector(VS);
+        if (V) {
+            const s = V.src;
+            const b = '?t=' + (new Date()).getTime();
+            V.src = '';
+            V.load();
+            setTimeout(() => {
+                V.src = s.split('?')[0] + b;
+                V.load();
+                V.play();
+            }, 1);
+        }
+    },
+    domReplace: (c) => {
+        const n = c.cloneNode(true);
+        if (c.parentNode) {
+            c.parentNode.replaceChild(n, c);
+            return n;
+        }
+        return c;
+    }
+};
+
+// --- Temporal Core Definition (Function Injection) ---
+
+const temporalCoreLogic = (config, utilities, reversionFunctions) => {
+    'use strict';
+    // Destructure config and external functions
+    const {CORE_KEY, PLAYER_SELECTOR, VIDEO_ELEMENT_SELECTOR, REVERSION_DELAY_MS, MAX_RECURSIVE_DEPTH, ACTION_AD_DETECTED, ACTION_ACQUIRE_CORE, ACTION_CORE_REPORT, ACTION_LOG_EVENT, PLAYER_HEALTH_INTERVAL_MS, KEY_VERIFICATION_LIMIT} = config;
+    const {executionId} = utilities;
+    const {Fs, Fp, Dm} = reversionFunctions;
+
+    // Utility recreation
+    const D = (s) => s.split('').map(c => String.fromCharCode(c.charCodeAt(0) ^ CORE_KEY)).join('');
+
+    // Aliases
+    const I = executionId;
+    const A = D(config.ACTION_AD_DETECTED);
+    const Q = D(config.ACTION_ACQUIRE_CORE);
+    const R = D(config.ACTION_CORE_REPORT);
+    const L_ACT = D(config.ACTION_LOG_EVENT);
+    const P = PLAYER_SELECTOR;
+    const VS = VIDEO_ELEMENT_SELECTOR;
+    const L = REVERSION_DELAY_MS;
+    const MAX_DEPTH = MAX_RECURSIVE_DEPTH;
+    const MAX_VERIFY = KEY_VERIFICATION_LIMIT;
+
+    let T = null;
+    let K = {k0: null, k1: null, k2: null};
+    let V = null;
+    // Stage 3: Performance Optimization - Cache the result of TPL traversal
+    let Gc_Cache = null;
+
+    const logCoreError = (status, detail) => {
+        const message = { type: I, action: L_ACT, status: status, detail: detail, time: Date.now() };
+        window.postMessage(message, '*');
+    };
+
+    const S = [
+        (f) => typeof f === 'function' && f.length === 1,
+        (f) => typeof f === 'function' && f.length === 0,
+        (f) => typeof f === 'function' && f.length === 0
+    ];
+
+    const verifyKey = (obj, keyIndex, attempts = 0) => {
+        if (attempts >= MAX_VERIFY) return false;
+        const keyName = `k${keyIndex}`;
+        const key = K[keyName];
+        if (!key) return false;
+
+        if (!S[keyIndex](obj[key])) {
+            for (const newKey in obj) {
+                if (newKey !== key && S[keyIndex](obj[newKey])) {
+                    K[keyName] = newKey;
+                    return true;
+                }
+            }
+            return false;
+        }
+        return true;
+    };
+
+    const Ck = (o) => {
+        for (const k in o) {
+            const v = o[k];
+            if (!K.k0 && S[0](v)) {K.k0 = k; continue;}
+            if (!K.k1 && S[1](v)) {K.k1 = k; continue;}
+            if (!K.k2 && S[2](v)) {K.k2 = k; continue;}
+            if (K.k0 && K.k1 && K.k2) return o;
+        }
+        return null;
+    };
+    const RC = (o, d = 0) => {
+        if (d > MAX_DEPTH || !o || typeof o !== 'object') return null;
+        try {
+            const s = Ck(o);
+            if (s) return s;
+            for (const k in o) {
+                const v = o[k];
+                if (v && typeof v === 'object' && v !== o) {
+                    const f = RC(v, d + 1);
+                    if (f) return f;
+                }
+            }
+        } catch (e) {}
+        return null;
+    };
+
+    // Stage 3: Algorithmic Enhancement - Implement caching for TPL context retrieval.
+    const GetContextCached = (t) => {
+        if (Gc_Cache) return Gc_Cache;
+        if (!t) return null;
+        K = {k0: null, k1: null, k2: null}; // Reset keys for new traversal
+        for (const k in t) {
+            if (k.startsWith('__react') || k.startsWith('__vue') || k.startsWith('__next')) {
+                const R_ctx = RC(t[k], 0);
+                if (R_ctx) {
+                    Gc_Cache = R_ctx;
+                    return R_ctx;
+                }
+            }
+        }
+        return null;
+    };
+
+    const RS = (p, c) => {
+        if (!verifyKey(p, 0) || !verifyKey(p, 1) || !verifyKey(p, 2)) {
+             logCoreError('FAILED_KEY_VERIFICATION', `Keys: k0=${K.k0}, k1=${K.k1}, k2=${K.k2}`);
+             // Stage 2: Structural Refactoring - Clear cache on failure to force a new traversal attempt
+             Gc_Cache = null;
+             window.postMessage({type: I, action: R, status: 'FAILED_KEY_VERIFICATION'}, '*');
+             return;
+        }
+
+        try {
+            Fs(c, VS);
+            setTimeout(() => {
+                p[K.k1]();
+                p[K.k0](true);
+                p[K.k2]();
+                Fp(c, VS);
+                window.postMessage({type: I, action: R, status: 'SUCCESS_TPL_REVERT'}, '*');
+            }, L);
+        } catch (e) {
+            try {
+                // DOM replacement fallback
+                const n = Dm(c);
+                Gc_Cache = null; // Invalidate cache after DOM replacement
+                T = GetContextCached(n);
+                if (!T) { throw new Error('DOM_REACQUIRE_FAILED'); }
+                Fs(n, VS);
+                setTimeout(() => { n.querySelector(VS).play(); }, L);
+                window.postMessage({type: I, action: R, status: 'DOM_REVERT_SUCCESS'}, '*');
+            } catch (e2) {
+                logCoreError('FAILED_EXECUTION', e2.message);
+                T = null;
+                Gc_Cache = null;
+                window.postMessage({type: I, action: R, status: 'FAILED_EXECUTION'}, '*');
+            }
+        }
+    };
+
+    const startHealthMonitor = () => {
+        const c = document.querySelector(P);
+        if (!c) return;
+        V = c.querySelector(VS);
+        if (!V) return;
+
+        let checkInterval = setInterval(() => {
+            if (V.readyState < 4 && !V.paused && !V.ended) {
+                clearInterval(checkInterval);
+                window.postMessage({type: I, action: A}, '*');
+            }
+        }, PLAYER_HEALTH_INTERVAL_MS);
+    };
+
+    window.addEventListener('message', (e) => {
+        if (e.data?.type !== I || e.origin.startsWith('moz-nullprincipal') || e.origin === 'null') {
+             return;
+        }
+
+        const action = e.data?.action;
+
+        if (action === Q) {
+            const c = document.querySelector(P);
+            if (c) {
+                T = GetContextCached(c); // Use cached function
+                window.postMessage({type: I, action: R, status: T ? 'ACQUIRED' : 'FAILED_ACQUISITION'}, '*');
+                if (T) startHealthMonitor();
+            }
+        }
+        if (action === A) {
+            const c = document.querySelector(P);
+            if (!c) { logCoreError('FAILED_NO_PLAYER', 'Container Missing'); window.postMessage({type: I, action: R, status: 'FAILED_NO_PLAYER'}, '*'); return; }
+            if (!T) {
+                T = GetContextCached(c); // Use cached function on ad detection if TPL was lost
+            }
+            if (!T) {
+                Fp(c, VS);
+                logCoreError('FAILED_NO_TPL', 'No TPL, Forced Reload');
+                window.postMessage({type: I, action: R, status: 'FAILED_NO_TPL'}, '*');
+                return;
+            }
+            RS(T, c);
+        }
+    });
+};
+
+// --- Injection and Lifecycle ---
+
+function injectExecutionCore() {
+    // Stage 4: Check if reattempt is allowed BEFORE checking throttle limit
+    const isThrottleExpired = state.logState.errorCount >= CONFIG.LOGGING_THROTTLE_LIMIT;
+    const timeSinceLastAttempt = Date.now() - state.logState.lastAttemptTimestamp;
+    const reattemptDelay = CONFIG.THROTTLE_REATTEMPT_DELAY_MINUTES * 60 * 1000;
+
+    // Stage 4: Self-Healing Logic
+    if (isThrottleExpired && timeSinceLastAttempt < reattemptDelay) {
+        console.warn(`[${CONFIG.EVENT_NAMESPACE}] Self-Throttle engaged. Next re-evaluation attempt in ${Math.round((reattemptDelay - timeSinceLastAttempt) / 60000)} mins.`);
+        return;
+    }
+
+    // Reset error count if we attempt to inject after the self-healing delay
+    if (isThrottleExpired && timeSinceLastAttempt >= reattemptDelay) {
+         console.warn(`[${CONFIG.EVENT_NAMESPACE}] Self-Healing Reattempt: Resetting error counter for a fresh core injection.`);
+         state.logState.errorCount = 0;
+         Utilities.setLogState(state.logState);
+    }
+
+    // Stage 4: Update last attempt timestamp before injection
+    state.logState.lastAttemptTimestamp = Date.now();
+    Utilities.setLogState(state.logState);
+
+    const reversionFunctions = {
+        Fs: ReversionModule.forceStop.toString(),
+        Fp: ReversionModule.forcePlay.toString(),
+        Dm: ReversionModule.domReplace.toString()
+    };
+
+    const coreFunctionBody = `(${temporalCoreLogic.toString()})(${JSON.stringify(CONFIG)}, {executionId: '${Utilities.executionId}'}, {Fs: ${reversionFunctions.Fs}, Fp: ${reversionFunctions.Fp}, Dm: ${reversionFunctions.Dm}})`
+
+    const coreScript = document.createElement('script');
+    coreScript.textContent = coreFunctionBody;
+    const target = document.head || document.documentElement;
+    target.insertBefore(coreScript, target.firstChild);
+    coreScript.remove();
+    window.postMessage({type: Utilities.executionId, action: CONFIG.ACTION_ACQUIRE_CORE}, window.location.origin);
+}
+
+function manageLifecycle() {
+    const playerContainer = document.querySelector(CONFIG.PLAYER_SELECTOR);
+    if (!playerContainer) {
+        state.healthCheckTimer = setTimeout(manageLifecycle, CONFIG.RETRY_DELAY_MS);
+        return;
+    }
+    if (state.healthCheckTimer) clearTimeout(state.healthCheckTimer);
+
+    const lifecycleConfig = {childList: true, subtree: true, attributes: true, attributeFilter: ['class']};
+    const lifecycleCallback = (mutationsList, observer) => {
+        let shouldReacquire = false;
+        let videoElementFound = false;
+
+        for (const mutation of mutationsList) {
+            if (mutation.type === 'childList') {
+                for (const node of mutation.addedNodes) {
+                    if (node.matches && node.matches(CONFIG.VIDEO_ELEMENT_SELECTOR)) {
+                        videoElementFound = true;
+                        break;
+                    }
+                }
+            }
+
+            const target = mutation.target;
+            const isPlayerStateChange = (target.closest(CONFIG.PLAYER_SELECTOR) && mutation.attributeName === 'class');
+            const isElementRemoval = (mutation.removedNodes.length > 0 && Array.from(mutation.removedNodes).some(n => n.closest(CONFIG.PLAYER_SELECTOR)));
+            if (isPlayerStateChange || isElementRemoval || state.isInitialAcquisition) {
+                shouldReacquire = true;
+            }
+        }
+
+        if (shouldReacquire) {
+            state.isInitialAcquisition = false;
+            window.postMessage({type: Utilities.executionId, action: CONFIG.ACTION_ACQUIRE_CORE}, window.location.origin);
+        }
+
+        if (videoElementFound) {
+            attachVideoListener();
+        }
+    };
+    if (state.lifecycleObserver) state.lifecycleObserver.disconnect();
+    state.lifecycleObserver = new MutationObserver(lifecycleCallback);
+    state.lifecycleObserver.observe(playerContainer, lifecycleConfig);
+
+    attachVideoListener();
+}
+
+function attachVideoListener() {
+    const playerContainer = document.querySelector(CONFIG.PLAYER_SELECTOR);
+    if (!playerContainer) return;
+
+    const videoElement = playerContainer.querySelector(CONFIG.VIDEO_ELEMENT_SELECTOR);
+    if (!videoElement) return;
+
+    // Stage 2: Bug Fix - Ensure we don't attach multiple listeners to the same video element
+    if (state.videoSrcListener) {
+        videoElement.removeEventListener('loadstart', state.videoSrcListener);
+    }
+
+    const videoSrcChangeHandler = () => {
+         window.postMessage({type: Utilities.executionId, action: CONFIG.ACTION_ACQUIRE_CORE}, window.location.origin);
+    };
+
+    videoElement.addEventListener('loadstart', videoSrcChangeHandler);
+    state.videoSrcListener = videoSrcChangeHandler;
+}
+
+
+function handleCoreResponse(event) {
+    if (event.data?.type !== Utilities.executionId) return;
+
+    if (event.data?.action === CONFIG.ACTION_LOG_EVENT) {
+        const {status, detail} = event.data;
+        state.logState.errorCount += 1;
+        state.logState.lastError = `${status}: ${detail}`;
+        // Stage 4: Do not immediately update lastAttemptTimestamp here, only on injection attempt
+        Utilities.setLogState(state.logState);
+
+        console.error(`[${CONFIG.EVENT_NAMESPACE}] CORE ERROR #${state.logState.errorCount}: ${status} - ${detail}`);
+
+        // If the error threshold is reached, reacquisition is disabled, but a re-attempt is scheduled on next page load.
+        if (state.logState.errorCount >= CONFIG.LOGGING_THROTTLE_LIMIT) {
+             console.error(`[${CONFIG.EVENT_NAMESPACE}] CRITICAL: Reacquisition disabled. Self-healing attempt scheduled for next page load after ${CONFIG.THROTTLE_REATTEMPT_DELAY_MINUTES} minutes.`);
+             return;
+        }
+    }
+
+    if (event.data?.action === CONFIG.ACTION_CORE_REPORT) {
+        const {status} = event.data;
+        if (status.includes('FAILED') && state.logState.errorCount < CONFIG.LOGGING_THROTTLE_LIMIT) {
+            window.postMessage({type: Utilities.executionId, action: CONFIG.ACTION_ACQUIRE_CORE}, window.location.origin);
+        }
+    }
+}
+
+function startup() {
+    state.logState = Utilities.getLogState({ errorCount: 0, timestamp: 0, lastError: null, lastAttemptTimestamp: 0 });
+
+    // Stage 3: Hook immediately before any other synchronous operations
+    if (window.self === window.top) {
+        hookIntrinsics();
+        window.addEventListener('message', handleCoreResponse);
+    }
+
+    // Stage 3: Load config asynchronously after hooks are applied
+    loadRemoteConfigAsync();
+
+    if (window.self !== window.top) return;
+
+    const isThrottled = state.logState.errorCount >= CONFIG.LOGGING_THROTTLE_LIMIT;
+    const timeSinceLastAttempt = Date.now() - state.logState.lastAttemptTimestamp;
+    const reattemptDelay = CONFIG.THROTTLE_REATTEMPT_DELAY_MINUTES * 60 * 1000;
+    const canReattempt = timeSinceLastAttempt >= reattemptDelay;
+
+    if (isThrottled && !canReattempt) {
+        console.warn(`[${CONFIG.EVENT_NAMESPACE}] Self-Throttle engaged at startup. Skipping injection.`);
+    }
+
+    // Only inject and manage lifecycle if not throttled, OR if the reattempt delay has passed.
+    if (!isThrottled || canReattempt) {
+        window.setTimeout(injectExecutionCore, CONFIG.INJECTION_DELAY_MS);
+        window.setTimeout(manageLifecycle, CONFIG.INJECTION_DELAY_MS * 2);
+    }
+}
+
+startup();
+})();
